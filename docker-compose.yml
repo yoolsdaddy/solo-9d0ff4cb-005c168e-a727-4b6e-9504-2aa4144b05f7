@@ -1,0 +1,28 @@
+services:
+  dns-trace:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: dns-answer-trace:1.0.0
+    container_name: dns-answer-trace
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      # 状态持久化文件（命名卷）；首次启动且无状态时载入内置演示场景
+      DNS_TRACE_STATE_FILE: /data/state.json
+      DNS_TRACE_SEED_DEMO: "1"
+      DNS_TRACE_LOG_LEVEL: info
+      TZ: UTC
+    volumes:
+      - dns-trace-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
+
+volumes:
+  dns-trace-data:
+    name: dns-trace-data
