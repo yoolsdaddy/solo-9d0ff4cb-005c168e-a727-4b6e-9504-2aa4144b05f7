@@ -315,3 +315,67 @@ pytest -q
 python3 scripts/demo_api.py
 ./scripts/demo_walkthrough.sh
 ```
+
+---
+
+# 七、离线回放 API（请求合并对比）—— 增量交付
+
+## 7.1 需求对照与实现落点
+
+| 需求（本次要点） | 实现 |
+| --- | --- |
+| 指定一台权威实例 + A/CNAME 各自回包耗时（正整数秒）+ 一批查询（到达秒、域名、首查类型、等待上限） | `ReplayRequest`（`app/models.py`）：`instance_id`、`latency_a_seconds≥1`、`latency_cname_seconds≥1`、`queries[]`（`arrival_second≥0`、`wait_limit_seconds≥1`，`query_id` 唯一性校验）；历史可内联或引用存储（实例缺失 422 `UNKNOWN_INSTANCE`、无历史 422 `INSTANCE_HISTORY_EMPTY`） |
+| 合并开 / 关各跑一次，都从空缓存开始，共用同一份权威历史 | `app/replay.py::run_replay` 纯函数被调用两次（`coalescing=True/False`），每次内部新建独立 cache / inflight / request_log；版本列表 `build_versions` 只构建一次并共享 |
+| 上游按发出时唯一生效版本回包，无唯一版本回失败 | `resolve_version`：半开 `[vf, vt)` 过滤发出秒生效版本，恰好 1 个才成功；0 个或 ≥2 个均回 `NO_UNIQUE_VERSION`，失败包不写缓存但计入上游请求数 |
+| 成功回包才按原始 TTL 缓存，到期当秒算未命中 | 仅 `req.ok` 时写 `cache[key]=(value, reply_at + ttl)`；`cache_get` 在 `t >= expiry` 时返回 None |
+| 同秒先回包、再查缓存；新请求只在截止前发出；截止秒仍可收回包/读缓存 | 主循环每秒固定三步：到期回包处理 → 本秒新到达处理 → `deadline==t` 超时扫描；发送门槛 `t >= deadline → cannot_send`，读缓存无门槛 |
+| 合并时同名同类型未命中共等一次在途；关闭时各自发出 | 合并模式维护 `inflight_index[(qname,qtype)]`，未命中先挂接既有在途请求（等待者按加入顺序记录）；关闭模式跳过索引直接 `send_upstream` |
+| 直查 A 或一跳 CNAME 后查 A，两段共用等待上限 | CNAME 回包成功同秒以同一 query 的 `deadline` 续查 A；目标本身存在 CNAME 历史 → `CNAME_MULTI_HOP_UNSUPPORTED` |
+| 等待者超时后已发请求照常回包并缓存 | 超时扫描只改 query 状态；在途请求不受影响，回包时 `st.status is not None` 的等待者跳过补答，缓存仍写入 |
+| 分别统计上游请求数，逐笔给地址与完成时刻，或标明失败/超时 | 响应 `comparison`（两次请求数、省单数、节省比例）+ 每模式 `upstream_requests/by_qtype/failed_upstream_replies/query_counters` + 逐笔 `status/address/cname_target/completed_at(_iso)/fail_reason/requests` + 完整 `upstream_request_log` |
+| 用现有 Docker Compose 启动、在 /docs 演示 | 无需改 Compose（新代码随 `COPY app` 进镜像）；新增 OpenAPI 标签组“6. 离线回放（请求合并对比）”、`POST /api/v1/replay` 与 `GET /api/v1/replay/demo`（含请求体示例），首页落地页加入口说明 |
+
+## 7.2 实测结果（`GET /api/v1/replay/demo` 载荷，lat A=3s / CNAME=2s）
+
+合并开：**7** 个上游请求（A 6 + CNAME 1，其中 1 个失败回包）；
+合并关：**9** 个（A 7 + CNAME 2）；**合并省 2 个，节省 22.22%**。
+逐笔结果两模式一致（合并只改变请求数，不改变任一查询的最终成败与完成时刻）：
+
+| query | 场景 | 结果 |
+| --- | --- | --- |
+| q1/q2 | 同秒 CNAME 未命中 | ok，t=5 完成（CNAME t=2 回 + A t=5 回）；合并模式共等 1 CNAME + 1 A |
+| q0 | t=1 发 A，t=4 回包 TTL=5 | ok，t=4，缓存到期秒 t=9 |
+| q3 | t=8 到达（到期前一秒） | ok，t=8 纯缓存命中（无上游请求） |
+| q4 | t=9 到达（**到期当秒**） | miss → t=9 重新发上游，t=12 完成 |
+| q5 | 等待上限 1s（截止 t=8），回包 t=10 | **timeout@t=8**；在途请求 t=10 照常回包并缓存 |
+| q6 | t=10 到达，同秒先收回包再处理到达 | ok，t=10 直接命中 q5 触发的缓存（无上游请求） |
+| q7 | 发出秒 t=6 有两个同时生效版本 | **failed `NO_UNIQUE_VERSION`**@t=9，失败不缓存 |
+| q8 | t=12 版本切换边界（半开）后到达 | ok，取到新版本地址 203.0.113.20@t=15 |
+
+自测命令与结果：
+
+```bash
+PYTHONPATH=/tmp/pylibs python3 -m pytest tests/test_replay.py tests/test_replay_api.py -q
+# 19 个回放测试全部通过；全量 pytest -q → 55 passed（原 36 个无回归）
+```
+
+关键口径均有专门测试锁定：`test_cache_expiry_second_is_a_miss`（到期当秒未命中）、
+`test_first_waiter_timeout_but_inflight_replies_and_caches`（首个等待者超时 +
+照常回包缓存 + 后来者同秒命中）、`test_reply_at_deadline_second_is_accepted_but_no_new_send`
+（截止秒可收回包但不发新请求）、`test_cname_one_hop_shares_wait_budget_and_chains_requests`
+（一跳 CNAME 两段共用上限）、`test_cached_cname_continues_to_a_in_same_second`
+（CNAME 缓存命中当秒续查 A——走查时发现并修复的缺陷，见下）、
+`test_no_unique_version_returns_failure_and_is_not_cached`、
+`test_coalescing_saves_upstream_requests_for_concurrent_misses`。
+
+走查中发现并修复的缺陷：初版只在 CNAME **回包**路径续查 A 段，CNAME 直接命中
+缓存（`lookup` 返回 `done`）时主循环未续查，查询会被遗留到兜底超时；已抽出
+`continue_cname_to_a` 公共逻辑并由上述回归测试锁定。
+
+## 7.3 余项（回放功能）
+
+1. 回包耗时按记录类型取固定秒数（题目口径）；未建模丢包重试、抖动与并行上游连接数上限。
+2. 回放为无状态计算，不落存储、不产生持久化报告；如需留存可在调用方保存响应。
+3. 本沙箱无 Docker 守护进程，未能实际 `docker compose up`；已做静态核对
+   （Dockerfile `COPY app /srv/app` 覆盖新模块、Compose 无需改动），
+   并用同一钉版依赖（fastapi 0.115.6 / pydantic 2.10.4）在本地 uvicorn 实测接口与 /docs。

@@ -29,12 +29,16 @@ from .models import (
     InstanceUpsertIn,
     InvestigateRequest,
     InventoryReplaceIn,
+    ReplayRequest,
 )
-from .seed import build_seed, headline_inline_payload
+from .replay import ReplayQuery, build_versions, run_replay
+from .normalization import epoch_seconds, iso_z
+from .seed import build_seed, headline_inline_payload, replay_demo_payload
 from .store import Store, StoreError
 
 STATE_FILE = os.environ.get("DNS_TRACE_STATE_FILE") or None
 SEED_ON_START = os.environ.get("DNS_TRACE_SEED_DEMO", "").lower() in ("1", "true", "yes", "on")
+DEFAULT_REPLAY_EPOCH = "2026-12-06T00:00:00Z"
 
 
 def create_app(store: Optional[Store] = None, seed_on_start: Optional[bool] = None) -> FastAPI:
@@ -90,6 +94,8 @@ def create_app(store: Optional[Store] = None, seed_on_start: Optional[bool] = No
         {"name": "3. 递归解析器抓包", "description": "批量上报 / 批查同一递归解析器的抓包摘要。"},
         {"name": "4. 整批溯源", "description": "核心分析：输出每段答复的实例 / 版本 / 取回时刻候选与诊断。"},
         {"name": "5. 演示与重置", "description": "内置确定性演示场景。"},
+        {"name": "6. 离线回放（请求合并对比）",
+         "description": "给定权威历史与回包耗时，合并开 / 关各回放同一批查询，对比上游请求数。"},
     ]
     app.openapi_tags = tags  # type: ignore[attr-defined]
 
@@ -133,6 +139,10 @@ text-decoration:none;margin:8px 8px 8px 0} code{background:#f3f4f6;padding:2px 6
 <li>查看返回的 <code>segments</code> / <code>chains</code> / <code>findings</code> / <code>conclusion</code>。</li>
 <li>或运行仓库内 <code>scripts/demo_api.py</code> 与 <code>scripts/demo_walkthrough.sh</code>。</li>
 </ol>
+<h2>离线回放：请求合并能省多少上游查询？</h2>
+<p>调用 <code>POST /api/v1/replay</code>（示例见 <code>GET /api/v1/replay/demo</code>）：
+指定一台权威实例、A/CNAME 回包耗时与一批查询，服务会让<b>合并开 / 关各从空缓存回放一次</b>，
+返回上游请求数对比与逐笔地址 / 完成时刻 / 失败 / 超时结果。</p>
 <p>核心恒等式：<code>E = 观测时刻 + 剩余TTL</code>（同缓存代恒定），
 <code>取回时刻 R = E - 原始TTL</code>，再校验 R 是否落在某版本生效时段内。</p>
 </body></html>""")
@@ -340,6 +350,87 @@ text-decoration:none;margin:8px 8px 8px 0} code{background:#f3f4f6;padding:2px 6
                          for rid, (name, obs) in seed.captures.items()},
             "incident": seed.incident,
         }
+
+    # ----------------------------------------------------------------- 6. replay
+    def _run_replay_both_modes(req: ReplayRequest) -> dict[str, Any]:
+        if req.history is not None:
+            raw_versions = [v.model_dump(mode="json") for v in req.history]
+            history_source = "inline"
+        else:
+            if store.get_instance(req.instance_id) is None:
+                raise StoreError(
+                    "UNKNOWN_INSTANCE",
+                    f"实例 {req.instance_id!r} 不在权威实例清单中；请先 PUT /api/v1/instances "
+                    f"或在请求体内联 history", 422)
+            rows = store.list_history(instance_id=req.instance_id)
+            if not rows:
+                raise StoreError(
+                    "INSTANCE_HISTORY_EMPTY",
+                    f"实例 {req.instance_id!r} 没有任何历史版本；请先 POST /api/v1/history "
+                    f"或在请求体内联 history", 422)
+            raw_versions = rows
+            history_source = "store"
+
+        if req.epoch is not None:
+            epoch = epoch_seconds(req.epoch)
+        elif req.history is not None:
+            # 内联历史：默认以最早版本的生效时刻为相对秒基准，
+            # 使 arrival_second=0 即落在历史窗口起点附近。
+            epoch = min(epoch_seconds(v.valid_from) for v in req.history)
+        else:
+            epoch = epoch_seconds(DEFAULT_REPLAY_EPOCH)
+        versions = build_versions(raw_versions, epoch=epoch)
+        queries = [
+            ReplayQuery(
+                query_id=q.query_id, arrival=q.arrival_second, qname=q.qname,
+                qtype=q.qtype, deadline=q.arrival_second + q.wait_limit_seconds, index=i,
+            )
+            for i, q in enumerate(req.queries)
+        ]
+
+        runs: dict[str, Any] = {}
+        for mode, flag in (("coalescing_on", True), ("coalescing_off", False)):
+            runs[mode] = run_replay(
+                versions=versions, queries=queries,
+                latency_a=req.latency_a_seconds, latency_cname=req.latency_cname_seconds,
+                coalescing=flag, epoch=epoch,
+            )
+        on_req = runs["coalescing_on"]["upstream_requests"]
+        off_req = runs["coalescing_off"]["upstream_requests"]
+        saved = off_req - on_req
+        return {
+            "instance_id": req.instance_id,
+            "history_source": history_source,
+            "history_version_count": len(versions),
+            "epoch": iso_z(epoch),
+            "latency_seconds": {"A": req.latency_a_seconds, "CNAME": req.latency_cname_seconds},
+            "query_count": len(req.queries),
+            "semantics": {
+                "second_order": "同秒先处理回包，再处理新查询，最后做截止秒超时扫描",
+                "version_pick": "按请求发出时刻选唯一生效版本（半开 [valid_from, valid_to)）；无唯一版本回失败包",
+                "cache": "仅成功回包按原始 TTL 缓存，到期当秒算未命中",
+                "coalescing": "开启时同名同类型未命中共等一次在途请求；关闭时各自发出",
+                "deadline": "截止秒仍可收回包或读缓存；新上游请求只在截止前发出",
+                "cname": "支持直查 A 或一跳 CNAME 后查 A，两段共用等待上限；等待者超时后在途请求照常回包并缓存",
+            },
+            "comparison": {
+                "upstream_requests_coalescing_on": on_req,
+                "upstream_requests_coalescing_off": off_req,
+                "upstream_requests_saved": saved,
+                "saved_ratio": round(saved / off_req, 4) if off_req else 0.0,
+            },
+            "runs": runs,
+        }
+
+    @app.post("/api/v1/replay", tags=["6. 离线回放（请求合并对比）"],
+              summary="离线回放：请求合并开 / 关各跑一次，对比上游查询数并逐笔给出结果")
+    def post_replay(req: ReplayRequest) -> dict[str, Any]:
+        return _run_replay_both_modes(req)
+
+    @app.get("/api/v1/replay/demo", tags=["6. 离线回放（请求合并对比）"],
+             summary="离线回放示例请求体（含合并省单、缓存到期、首个等待者超时三类场景）")
+    def replay_demo() -> dict[str, Any]:
+        return replay_demo_payload()
 
     # 定制 OpenAPI：补充 tags 顺序与中文标题（FastAPI 默认已足够，这里仅确保 tags 元数据生效）
     def custom_openapi() -> dict[str, Any]:

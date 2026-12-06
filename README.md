@@ -124,7 +124,7 @@ DNS_TRACE_SEED_DEMO=1 uvicorn app.main:app --host 127.0.0.1 --port 8000
 DNS_TRACE_STATE_FILE=./.data/state.json DNS_TRACE_SEED_DEMO=1 \
   uvicorn app.main:app --host 127.0.0.1 --port 8000
 
-pytest -q                                   # 36 个测试
+pytest -q                                   # 55 个测试
 ```
 
 > 本仓库开发环境为 Debian 12 + Python 3.11；`requirements.txt` 钉死了与
@@ -159,6 +159,8 @@ pytest -q                                   # 36 个测试
 | `POST /api/v1/demo/load-seed` | 重置并载入内置演示场景 |
 | `GET /api/v1/demo/scenario` | 主链路的完整内联请求体（可直接粘贴） |
 | `GET /api/v1/demo/seed` | 演示场景完整定义 |
+| `POST /api/v1/replay` | **离线回放**：请求合并开 / 关各从空缓存回放同一批查询，对比上游请求数 |
+| `GET /api/v1/replay/demo` | 离线回放示例请求体（覆盖省单 / 缓存到期 / 等待者超时 / 无唯一版本） |
 
 ### 4.1 一次请求完成全部排查（无状态模式）
 
@@ -305,9 +307,10 @@ curl -X POST http://localhost:8000/api/v1/captures -H 'Content-Type: application
 │   ├── models.py          # Pydantic 请求/响应模型与校验
 │   ├── normalization.py   # 域名/IP 规范化、ISO 时间与整秒 TTL 算术
 │   ├── engine.py          # 缓存代聚类、候选匹配、冲突/漏报/错配诊断、链路与结论
+│   ├── replay.py          # 离线回放引擎：合并开/关离散事件模拟、缓存与超时语义
 │   ├── store.py           # 线程安全存储、JSON 持久化、更正审计、报告集合快照
-│   └── seed.py            # 确定性演示场景
-├── tests/                 # 36 个 pytest（引擎场景 + HTTP 工作流 + 持久化）
+│   └── seed.py            # 确定性演示场景（含离线回放示例载荷）
+├── tests/                 # 55 个 pytest（引擎 + 回放 + HTTP 工作流 + 持久化）
 ├── scripts/
 │   ├── demo_api.py        # httpx 端到端演示（跨实例/冲突/更正）
 │   └── demo_walkthrough.sh# curl+jq 演示
@@ -320,7 +323,115 @@ curl -X POST http://localhost:8000/api/v1/captures -H 'Content-Type: application
 └── REPORT.md              # 实现说明、实测记录与余项
 ```
 
-## 7. 范围与边界
+## 7. 离线回放：请求合并能省多少上游查询？
+
+`POST /api/v1/replay` 在不接真实 DNS 的前提下，对一台**指定权威实例**做离散事件
+回放：给定 A、CNAME 各自的固定回包耗时（正整数秒）与一批查询（每笔含到达秒、
+域名、首查类型、等待上限），**合并开 / 关各跑一次，两次都从空缓存开始、共用同一份
+权威历史**，直接给出两次回放的上游请求数对比与逐笔结果。
+
+### 7.1 回放口径（与实现逐条对应）
+
+- **同秒处理顺序**：先处理到期回包 → 再处理本秒到达的新查询 → 最后做截止秒超时扫描。
+- **版本选择**：上游按**请求发出时刻**唯一生效的版本回包（半开 `[valid_from, valid_to)`）；
+  该时刻无生效版本或有多个版本同时生效（无“唯一版本”）→ 回失败包 `NO_UNIQUE_VERSION`，
+  失败不写缓存，但仍计入上游请求数。
+- **缓存**：仅成功回包才按版本**原始 TTL** 写缓存，到期时刻 = 回包时刻 + TTL；
+  **到期当秒算未命中**（`t >= expiry` 即 miss）。
+- **请求合并**：开启时同名同类型的未命中查询共等一次在途请求；关闭时每个未命中各自发出。
+- **等待上限**：直查 A 或一跳 CNAME 后查 A，**两段共用同一个等待上限**；
+  **截止秒仍可收回包或读缓存**，但新的上游请求只在 `t < 截止秒` 发出。
+- **超时不撤请求**：等待者超时（`TIMEOUT`）后，已发请求照常回包；成功结果照常缓存，
+  后续查询仍可命中，超时者不被补答。
+- CNAME 限定一跳；目标本身仍是 CNAME → `CNAME_MULTI_HOP_UNSUPPORTED`。
+- 时间以相对 `epoch` 的整秒偏移给出（默认内联历史取最早版本生效时刻为基准，
+  也可用 `epoch` 字段显式指定）；响应同时给出相对秒与 ISO 8601 时刻。
+
+### 7.2 请求 / 响应示例
+
+```bash
+# 1) 取内置示例（9 笔查询，覆盖全部关键口径）
+curl -sS http://localhost:8000/api/v1/replay/demo > /tmp/replay.json
+# 2) 提交回放
+curl -sS -X POST http://localhost:8000/api/v1/replay \
+  -H 'Content-Type: application/json' -d @/tmp/replay.json | jq .
+```
+
+请求体形状：
+
+```json
+{
+  "instance_id": "auth-demo",
+  "latency_a_seconds": 3,
+  "latency_cname_seconds": 2,
+  "history": [
+    {"instance_id": "auth-demo", "version_id": "c1",
+     "qname": "www.example.test", "qtype": "CNAME", "value": "cdn.example.net",
+     "ttl": 100, "valid_from": "2026-12-06T00:00:00Z"},
+    {"instance_id": "auth-demo", "version_id": "a1",
+     "qname": "cdn.example.net", "qtype": "A", "value": "203.0.113.30",
+     "ttl": 60, "valid_from": "2026-12-06T00:00:00Z"}
+  ],
+  "queries": [
+    {"query_id": "q1", "arrival_second": 0, "qname": "www.example.test",
+     "qtype": "CNAME", "wait_limit_seconds": 20},
+    {"query_id": "q2", "arrival_second": 0, "qname": "www.example.test",
+     "qtype": "CNAME", "wait_limit_seconds": 20}
+  ]
+}
+```
+
+`history` 省略时改为读取服务端已存储的该实例历史（实例不存在 → 422
+`UNKNOWN_INSTANCE`；实例无历史 → 422 `INSTANCE_HISTORY_EMPTY`）。
+
+响应摘要：
+
+```jsonc
+{
+  "instance_id": "auth-demo",
+  "history_source": "inline",
+  "epoch": "2026-12-06T00:00:00Z",
+  "comparison": {
+    "upstream_requests_coalescing_on": 7,
+    "upstream_requests_coalescing_off": 9,
+    "upstream_requests_saved": 2,          // 合并省下的上游查询数
+    "saved_ratio": 0.2222
+  },
+  "runs": {
+    "coalescing_on": {
+      "upstream_requests": 7,
+      "upstream_requests_by_qtype": {"A": 6, "CNAME": 1},
+      "failed_upstream_replies": 1,
+      "query_counters": {"ok": 7, "failed": 1, "timeout": 1},
+      "queries": [{
+        "query_id": "q5", "status": "timeout", "address": null,
+        "completed_at": 8, "completed_at_iso": "2026-12-06T00:00:08Z",
+        "fail_reason": "WAIT_DEADLINE_EXCEEDED",
+        "requests": {"cname_request_id": null, "a_request_id": "req-0006", "a_qname": "slow.example.net"}
+      }],
+      "upstream_request_log": [ /* 每个上游请求：发出秒/回包秒/生效版本/等待者清单 */ ]
+    },
+    "coalescing_off": { /* 同构，独立从空缓存回放 */ }
+  }
+}
+```
+
+逐笔 `status` 取值：`ok`（含 `address` 与 `completed_at`）、`failed`
+（`NO_UNIQUE_VERSION` / `CNAME_MULTI_HOP_UNSUPPORTED` / `DEADLINE_BEFORE_SEND`）、
+`timeout`（`WAIT_DEADLINE_EXCEEDED`）。
+
+### 7.3 在 /docs 的演示路径
+
+1. `docker compose up --build -d` 后打开 `http://localhost:8000/docs`；
+2. 找到标签 **“6. 离线回放（请求合并对比）”** → `GET /api/v1/replay/demo`
+   复制示例请求体；
+3. 在 `POST /api/v1/replay` 点 “Try it out” 粘贴并 Execute；
+4. 对比 `comparison` 中两次回放的上游请求数，展开 `runs.*.queries` 看逐笔结果，
+   展开 `upstream_request_log` 看每个上游请求的发出 / 回包时刻、生效版本与等待者。
+
+---
+
+## 8. 范围与边界
 
 - 仅处理 `A`（单地址，按 IP 规范化比较）与 `CNAME`（单目标域名）；
   多地址 A 集合、CNAME→CNAME 多跳会被识别并给出 `UNSUPPORTED`/

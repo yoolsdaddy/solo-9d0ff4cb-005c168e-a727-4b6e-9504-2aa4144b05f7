@@ -237,6 +237,84 @@ def _looks_like_ip(v: str) -> bool:
         return False
 
 
+class ReplayQueryIn(BaseModel):
+    """离线回放中的一笔客户端查询。"""
+
+    model_config = ConfigDict(json_schema_extra={"example": {
+        "query_id": "q1", "arrival_second": 0, "qname": "www.example.test",
+        "qtype": "CNAME", "wait_limit_seconds": 10,
+    }})
+
+    query_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.\-:]+$",
+                          description="查询 ID，结果按该 ID 逐笔回引。")
+    arrival_second: int = Field(ge=0, description="到达秒（相对 epoch 的非负整数秒偏移）。")
+    qname: str = Field(min_length=1, description="查询域名；大小写与末尾根点会被规范化。")
+    qtype: QType = Field(description="首查类型：直查 A，或先查 CNAME（一跳后自动查 A）。")
+    wait_limit_seconds: int = Field(ge=1, description="等待上限（正整数秒）；CNAME 两段共用该上限，截止秒=到达秒+等待上限。")
+
+    @field_validator("qname")
+    @classmethod
+    def _norm_qname(cls, v: str) -> str:
+        return normalize_name(v)
+
+
+class ReplayRequest(BaseModel):
+    """递归解析器离线回放请求：合并开 / 关各跑一次，共用同一份权威历史。"""
+
+    model_config = ConfigDict(json_schema_extra={"examples": [
+        {
+            "instance_id": "auth-demo",
+            "latency_a_seconds": 3,
+            "latency_cname_seconds": 2,
+            "history": [
+                {"instance_id": "auth-demo", "version_id": "c1",
+                 "qname": "www.example.test", "qtype": "CNAME", "value": "cdn.example.net",
+                 "ttl": 10, "valid_from": "2026-12-06T00:00:00Z"},
+                {"instance_id": "auth-demo", "version_id": "a1",
+                 "qname": "cdn.example.net", "qtype": "A", "value": "203.0.113.10",
+                 "ttl": 5, "valid_from": "2026-12-06T00:00:00Z"},
+            ],
+            "queries": [
+                {"query_id": "q1", "arrival_second": 0, "qname": "www.example.test",
+                 "qtype": "CNAME", "wait_limit_seconds": 10},
+                {"query_id": "q2", "arrival_second": 1, "qname": "www.example.test",
+                 "qtype": "CNAME", "wait_limit_seconds": 10},
+                {"query_id": "q3", "arrival_second": 20, "qname": "cdn.example.net",
+                 "qtype": "A", "wait_limit_seconds": 4},
+            ],
+        },
+    ]})
+
+    instance_id: str = Field(
+        min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.\-:]+$",
+        description="指定的一台权威实例 ID。内联历史时仅作为标签；引用存储历史时必须在实例清单中。",
+    )
+    latency_a_seconds: int = Field(ge=1, description="A 查询的权威回包耗时（正整数秒）。")
+    latency_cname_seconds: int = Field(ge=1, description="CNAME 查询的权威回包耗时（正整数秒）。")
+    history: Optional[list[VersionIn]] = Field(
+        default=None,
+        description="该权威实例的历史版本（无状态内联）；省略则从服务端已存储的该实例历史读取。",
+    )
+    queries: list[ReplayQueryIn] = Field(min_length=1, description="待回放的一批查询。")
+    epoch: Optional[datetime] = Field(
+        default=None,
+        description="相对秒偏移映射的基准时刻（默认 2026-12-06T00:00:00Z）；仅用于输出 ISO 时刻。",
+    )
+
+    @model_validator(mode="after")
+    def _check_history_scope_and_ids(self) -> "ReplayRequest":
+        ids = [q.query_id for q in self.queries]
+        if len(set(ids)) != len(ids):
+            raise ValueError("queries 内 query_id 必须唯一")
+        if self.history is not None:
+            bad = {v.instance_id for v in self.history if v.instance_id != self.instance_id}
+            if bad:
+                raise ValueError(
+                    f"内联历史的 instance_id 必须与指定权威实例一致，异常值：{sorted(bad)}"
+                )
+        return self
+
+
 class InvestigateRequest(BaseModel):
     """批量溯源请求。
 

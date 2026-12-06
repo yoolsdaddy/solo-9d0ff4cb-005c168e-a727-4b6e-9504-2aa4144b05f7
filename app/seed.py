@@ -147,6 +147,76 @@ def build_seed() -> SeedBundle:
     )
 
 
+def replay_demo_payload() -> dict:
+    """离线回放演示请求体：一份载荷同时覆盖三类关键口径。
+
+    * **合并省单**：q1/q2 同秒 CNAME 未命中，合并开时共等一次在途请求；
+    * **缓存到期当秒未命中**：q3 在 t=8 命中 TTL=5 的 A 缓存（t=4 取回，t=9 到期），
+      q4 在到期当秒 t=9 到达 → 未命中并重新发起上游请求；
+    * **首个等待者超时、在途请求照常回包缓存**：q5 等待上限 1 秒（t=8 截止），
+      A 回包耗时 3 秒（t=10 才回）→ q5 超时；q6 在 t=10 同秒先收回包写缓存，
+      再处理到达 → 直接命中缓存成功。
+    另含 q7：发出时刻存在两个同时生效版本 → 无唯一版本，回失败包；
+    q8：t=12 版本切换边界（半开区间）后取回新版本地址。
+    """
+    return {
+        "instance_id": "auth-demo",
+        "latency_a_seconds": 3,
+        "latency_cname_seconds": 2,
+        "epoch": "2026-12-06T00:00:00Z",
+        "history": [
+            {"instance_id": "auth-demo", "version_id": "c1",
+             "qname": "www.example.test", "qtype": "CNAME", "value": "cdn.example.net",
+             "ttl": 100, "valid_from": "2026-12-06T00:00:00Z"},
+            {"instance_id": "auth-demo", "version_id": "a-cdn-1",
+             "qname": "cdn.example.net", "qtype": "A", "value": "203.0.113.30",
+             "ttl": 60, "valid_from": "2026-12-06T00:00:00Z"},
+            # 缓存到期演示专用：t=1 发出 → t=4 回包，TTL=5 → t=9 到期当秒未命中
+            {"instance_id": "auth-demo", "version_id": "a-direct",
+             "qname": "direct.example.net", "qtype": "A", "value": "203.0.113.40",
+             "ttl": 5, "valid_from": "2026-12-06T00:00:00Z"},
+            {"instance_id": "auth-demo", "version_id": "a1",
+             "qname": "edge.example.net", "qtype": "A", "value": "203.0.113.10",
+             "ttl": 5, "valid_from": "2026-12-06T00:00:00Z",
+             "valid_to": "2026-12-06T00:00:12Z"},
+            {"instance_id": "auth-demo", "version_id": "a2",
+             "qname": "edge.example.net", "qtype": "A", "value": "203.0.113.20",
+             "ttl": 60, "valid_from": "2026-12-06T00:00:12Z"},
+            {"instance_id": "auth-demo", "version_id": "a-slow",
+             "qname": "slow.example.net", "qtype": "A", "value": "198.51.100.50",
+             "ttl": 40, "valid_from": "2026-12-06T00:00:00Z"},
+            {"instance_id": "auth-demo", "version_id": "a-ambig",
+             "qname": "ambig.example.net", "qtype": "A", "value": "198.51.100.7",
+             "ttl": 30, "valid_from": "2026-12-06T00:00:06Z",
+             "valid_to": "2026-12-06T00:00:08Z"},
+            {"instance_id": "auth-demo", "version_id": "a-base",
+             "qname": "ambig.example.net", "qtype": "A", "value": "198.51.100.8",
+             "ttl": 30, "valid_from": "2026-12-06T00:00:00Z"},
+        ],
+        "queries": [
+            {"query_id": "q1", "arrival_second": 0, "qname": "www.example.test",
+             "qtype": "CNAME", "wait_limit_seconds": 20},
+            {"query_id": "q2", "arrival_second": 0, "qname": "www.example.test",
+             "qtype": "CNAME", "wait_limit_seconds": 20},
+            # t=1 发出 → t=4 回包缓存（TTL 5，t=9 到期）
+            {"query_id": "q0", "arrival_second": 1, "qname": "direct.example.net",
+             "qtype": "A", "wait_limit_seconds": 10},
+            {"query_id": "q3", "arrival_second": 8, "qname": "direct.example.net",
+             "qtype": "A", "wait_limit_seconds": 5},
+            {"query_id": "q4", "arrival_second": 9, "qname": "direct.example.net",
+             "qtype": "A", "wait_limit_seconds": 8},
+            {"query_id": "q5", "arrival_second": 7, "qname": "slow.example.net",
+             "qtype": "A", "wait_limit_seconds": 1},
+            {"query_id": "q6", "arrival_second": 10, "qname": "slow.example.net",
+             "qtype": "A", "wait_limit_seconds": 6},
+            {"query_id": "q7", "arrival_second": 6, "qname": "ambig.example.net",
+             "qtype": "A", "wait_limit_seconds": 6},
+            {"query_id": "q8", "arrival_second": 12, "qname": "edge.example.net",
+             "qtype": "A", "wait_limit_seconds": 5},
+        ],
+    }
+
+
 def headline_inline_payload() -> dict:
     """返回只含主链路（跨实例取回）的无状态排查请求体，供 /docs 一键演示。"""
     seed = build_seed()
